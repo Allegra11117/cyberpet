@@ -4,6 +4,7 @@ import java.util.Arrays;
 
 import javax.swing.SwingUtilities;
 
+import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
@@ -18,6 +19,7 @@ import com.cyberpet.desktop.CyberPetDesktop;
  * @author cyberpet
  */
 @SpringBootApplication
+@MapperScan("com.cyberpet.mapper")
 public class CyberpetApplication {
 
     public static void main(String[] args) {

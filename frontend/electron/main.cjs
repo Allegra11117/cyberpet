@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, screen } = require("electron")
 const fs = require("fs")
 const path = require("path")
+const { spawn } = require("child_process")
 
 // 配置文件路径：用户数据目录下的 cyberpet-config.json
 const configPath = path.join(app.getPath("userData"), "cyberpet-config.json")
@@ -22,6 +23,156 @@ let mainWin = null, settingsWin = null, tray = null, currentShortcut = null
 
 // 判断是否为开发模式：通过环境变量 NODE_ENV 或命令行参数 --dev
 const isDev = process.env.NODE_ENV === "dev" || process.argv.includes("--dev")
+
+// 后端子进程引用（生产模式下自动启动内置 JRE + JAR）
+let backendProcess = null
+const BACKEND_PORT = 8910
+
+/**
+ * 解析内置 JRE 和 JAR 的路径。
+ *
+ * 生产模式（electron-builder 打包后）：
+ *   process.resourcesPath 指向 resources/ 目录
+ *   extraResources 中的文件在 resources/backend/ 下
+ * 开发模式：
+ *   使用项目根目录的相对路径
+ */
+function getBackendPaths() {
+  if (isDev) {
+    return {
+      java: "java",  // 依赖系统已安装的 Java
+      jar: path.join(__dirname, "..", "..", "backend", "target", "demo-0.0.1-SNAPSHOT.jar"),
+      cwd: path.join(__dirname, "..", "..", "backend")
+    }
+  }
+  // 生产模式：extraResources 解压到 resources/
+  const resourcesPath = process.resourcesPath
+  const backendDir = path.join(resourcesPath, "backend")
+  return {
+    java: path.join(backendDir, "jre", "bin", "java.exe"),
+    jar: path.join(backendDir, "app.jar"),
+    cwd: backendDir
+  }
+}
+
+/**
+ * 启动 Spring Boot 后端（生产模式自动启动，开发模式提示手动启动）。
+ *
+ * 生产模式直接使用内置 JRE 运行 JAR，stdout/stderr 静默重定向。
+ * 开发模式跳过启动，仅打印提示。
+ */
+function startBackend() {
+  const { java, jar, cwd } = getBackendPaths()
+
+  if (isDev) {
+    console.log("[Backend] 开发模式 — 请手动启动后端（start-all.bat）")
+    return
+  }
+
+  // 检查 JAR 和 JRE 是否存在
+  if (!fs.existsSync(jar)) {
+    console.error("[Backend] JAR 文件缺失:", jar)
+    return
+  }
+  if (!fs.existsSync(java)) {
+    console.error("[Backend] JRE 缺失:", java)
+    return
+  }
+
+  console.log("[Backend] 启动 Spring Boot...")
+  console.log("  JRE :", java)
+  console.log("  JAR :", jar)
+
+  try {
+    backendProcess = spawn(java, [
+      "-jar", jar,
+      `--server.port=${BACKEND_PORT}`,
+      "-Dserver.port=8910"
+    ], {
+      cwd: cwd,
+      stdio: "pipe",
+      detached: false,
+      windowsHide: true
+    })
+
+    backendProcess.stdout.on("data", () => {
+      // 生产模式静默，stdout 包含 Spring Boot banner / 日志，仅在需要时查看
+    })
+
+    backendProcess.stderr.on("data", (data) => {
+      const msg = data.toString()
+      if (msg.includes("ERROR") || msg.includes("Exception")) {
+        console.error("[Backend]", msg.trim())
+      }
+    })
+
+    backendProcess.on("error", (err) => {
+      console.error("[Backend] 启动失败:", err.message)
+    })
+
+    backendProcess.on("exit", (code, signal) => {
+      console.log(`[Backend] 进程退出 (code=${code}, signal=${signal})`)
+      backendProcess = null
+    })
+  } catch (e) {
+    console.error("[Backend] 启动异常:", e.message)
+  }
+}
+
+/**
+ * 轮询等待后端端口就绪。
+ *
+ * @returns {Promise<boolean>} 在超时（30s）内端口就绪返回 true，否则 false
+ */
+function waitForBackend() {
+  return new Promise((resolve) => {
+    const startTime = Date.now()
+    const MAX_WAIT = 30000   // 30 秒超时
+    const INTERVAL = 500
+
+    const check = () => {
+      const net = require("net")
+      const sock = new net.Socket()
+      sock.setTimeout(500)
+      sock.connect(BACKEND_PORT, "127.0.0.1", () => {
+        sock.destroy()
+        console.log("[Backend] 后端已就绪 (port 8910)")
+        resolve(true)
+      })
+      sock.on("error", () => {
+        sock.destroy()
+        if (Date.now() - startTime > MAX_WAIT) {
+          console.error("[Backend] 启动超时，继续运行（可能需要手动刷新）")
+          resolve(false)
+        } else {
+          setTimeout(check, INTERVAL)
+        }
+      })
+    }
+    check()
+  })
+}
+
+/**
+ * 清理后端子进程。
+ */
+function stopBackend() {
+  if (backendProcess) {
+    console.log("[Backend] 正在关闭...")
+    try {
+      backendProcess.kill("SIGTERM")
+      // 如果 5 秒内未退出，强制结束
+      setTimeout(() => {
+        if (backendProcess) {
+          try { backendProcess.kill("SIGKILL") } catch {}
+        }
+      }, 5000)
+    } catch (e) {
+      console.error("[Backend] 关闭失败:", e.message)
+    }
+    backendProcess = null
+  }
+}
 
 // 注册全局快捷键：先注销旧快捷键，再注册新快捷键
 // 触发时向主窗口发送 toggle-recording 消息
@@ -101,13 +252,14 @@ function createWindow() {
     transparent: true, frame: false, thickFrame: false,
     alwaysOnTop: true, resizable: false,
     skipTaskbar: true, title: "",
-    type: "toolbar",
     focusable: true,
-    titleBarStyle: "hidden",
     acceptFirstMouse: true,
     hasShadow: false,
     backgroundColor: "#00000000",
-    webPreferences: { preload: path.join(__dirname, "preload.cjs") }
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      autoplayPolicy: "no-user-gesture-required"
+    }
   })
 
   // 加载主页面
@@ -155,8 +307,17 @@ function createWindow() {
   createTray()
 }
 
-// 应用就绪后创建主窗口
-app.whenReady().then(createWindow)
+// 允许音频在非用户手势下自动播放（云端 TTS 在 fetch 回调中 play）
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+
+// 应用就绪后：启动后端 → 等待就绪 → 创建主窗口
+app.whenReady().then(async () => {
+  startBackend()
+  if (!isDev) {
+    await waitForBackend()
+  }
+  createWindow()
+})
 
 // IPC 事件：关闭应用
 ipcMain.on("close-window", () => { globalShortcut.unregisterAll(); app.quit() })
@@ -217,8 +378,16 @@ ipcMain.on("get-conversation", (event) => {
   event.returnValue = conversation
 })
 
-// 应用退出前注销所有全局快捷键
-app.on("will-quit", () => { globalShortcut.unregisterAll() })
+// 应用退出前：注销全局快捷键 + 关闭后端子进程
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll()
+  stopBackend()
+})
 
 // 所有窗口关闭时退出应用（macOS 除外，保持后台运行）
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit() })
+
+// 即将退出前确保后端子进程被清理（覆盖所有退出路径）
+app.on("before-quit", () => {
+  stopBackend()
+})

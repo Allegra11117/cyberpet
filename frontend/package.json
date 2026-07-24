@@ -1,5 +1,5 @@
 {
-  "name": "cyberpet-frontend",
+  "name": "cyberpet",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -10,6 +10,54 @@
     "preview": "vite preview",
     "electron:dev": "start /min vite & npx wait-on http://localhost:5173 && set NODE_ENV=dev && npx electron . --dev",
     "electron:build": "vite build && electron-builder"
+  },
+  "build": {
+    "appId": "com.cyberpet.desktop",
+    "productName": "CyberPet",
+    "copyright": "CyberPet",
+    "directories": {
+      "output": "release",
+      "buildResources": "public"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../backend/target/demo-0.0.1-SNAPSHOT.jar",
+        "to": "backend/app.jar"
+      },
+      {
+        "from": "../backend/jre-minimal",
+        "to": "backend/jre"
+      },
+      {
+        "from": "../backend/chat-history.json",
+        "to": "backend/chat-history.json"
+      },
+      {
+        "from": "../backend/rag-memory.json",
+        "to": "backend/rag-memory.json"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "public/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "CyberPet 桌宠"
+    }
   },
   "dependencies": {
     "@ai-zen/live2d-core": "^1.0.2",
