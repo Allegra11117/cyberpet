@@ -12,6 +12,8 @@
  */
 
 import { filterNonVerbal, extractSentences, softBreakAt } from './filter'
+import { getToken } from '../services/auth'
+import { attachAnalyser, stopLipSync } from './lipsync'
 
 // ============================================================
 //  TtsQueue — Web Audio 缓冲播放队列
@@ -72,6 +74,7 @@ export class TtsQueue {
     this.bufferQueue = []
     this._playing = false
     this._preloading = false
+    stopLipSync()
   }
 
   // ── 私有方法 ──────────────────────────
@@ -100,6 +103,7 @@ export class TtsQueue {
     // 从句子队列取一条新合成
     if (this.sentenceQueue.length === 0) {
       this._playing = false
+      stopLipSync() // 队列播完，嘴巴闭合
       return
     }
 
@@ -141,7 +145,8 @@ export class TtsQueue {
     if (this._muted || !this.audioCtx) return
     this.sourceNode = this.audioCtx.createBufferSource()
     this.sourceNode.buffer = buffer
-    this.sourceNode.connect(this.audioCtx.destination)
+    // 口型同步：source → analyser → destination（等价直连，中间多一跳 analyser 采样音量）
+    attachAnalyser(this.audioCtx, this.sourceNode)
     this.sourceNode.onended = () => {
       this.sourceNode?.disconnect()
       this.sourceNode = null
@@ -152,9 +157,12 @@ export class TtsQueue {
 
   /** 请求后端 TTS → 获取二进制 → decode 为 AudioBuffer */
   private async fetchDecode(text: string): Promise<AudioBuffer> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    const token = getToken()
+    if (token) headers['Authorization'] = `Bearer ${token}`
     const resp = await fetch(this.ttsUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ text }),
     })
     if (!resp.ok) {

@@ -1,0 +1,48 @@
+{
+	"Version": 3,
+	"FileReferences": {
+		"Moc": "白厄live2d.1.3.moc3",
+		"Textures": [
+			"白厄live2d.1.3.4096/texture_00.png"
+		],
+		"Physics": "白厄live2d.1.3.physics3.json",
+		"DisplayInfo": "白厄live2d.1.3.cdi3.json",
+		"Expressions": [
+			{ "Name": "眨眼",     "File": "wink.exp3.json" },
+			{ "Name": "卖萌",     "File": "卖萌.exp3.json" },
+			{ "Name": "星星眼",   "File": "星星眼.exp3.json" },
+			{ "Name": "手机",     "File": "手机.exp3.json" },
+			{ "Name": "拿手机",   "File": "拿手机.exp3.json" },
+			{ "Name": "按手机",   "File": "按手机.exp3.json" },
+			{ "Name": "狗狗耳朵", "File": "狗狗耳朵.exp3.json" },
+			{ "Name": "萨摩耳朵", "File": "萨摩耳朵.exp3.json" },
+			{ "Name": "金瞳",     "File": "金瞳.exp3.json" },
+			{ "Name": "魅惑",     "File": "魅惑.exp3.json" },
+			{ "Name": "黑化",     "File": "黑化.exp3.json" }
+		]
+	},
+	"Groups": [
+		{
+			"Target": "Parameter",
+			"Name": "LipSync",
+			"Ids": [
+				"ParamEyeLOpen",
+				"ParamEyeLSmile",
+				"ParamEyeROpen",
+				"ParamEyeRSmile",
+				"ParamEyeBallX"
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Name": "EyeBlink",
+			"Ids": [
+				"ParamEyeLOpen",
+				"ParamEyeLSmile",
+				"ParamEyeROpen",
+				"ParamEyeRSmile",
+				"ParamEyeBallX"
+			]
+		}
+	]
+}

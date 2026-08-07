@@ -1,6 +1,49 @@
+# === Node / Frontend ===
 node_modules/
 dist/
-.env
 *.log
+npm-debug.log*
+
+# === Vite ===
+frontend/vite.config.ts.timestamp-*
+
+# === Java / Maven ===
+backend/target/
+backend/.mvn/
+*.class
+*.jar
+*.war
+
+# === IDE / Editor ===
+.vscode/
+.idea/
+*.iml
+.project
+.classpath
+.settings/
+
+# === OS ===
 .DS_Store
 Thumbs.db
+
+# === JRE (too large, not for version control) ===
+backend/jre-minimal/
+
+# === Test / Temp files ===
+*_test.wav
+*_test.mp3
+test_*.mp3
+test_*.wav
+
+# === Runtime data ===
+backend/rag-memory.json
+
+# === Environment / Secrets ===
+.env
+.env.local
+.env.*.local
+application-local.properties
+
+# === Build output ===
+frontend/out/
+frontend/release/

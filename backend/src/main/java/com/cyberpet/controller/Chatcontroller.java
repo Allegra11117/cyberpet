@@ -10,19 +10,17 @@ import java.util.concurrent.CompletableFuture;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.cyberpet.annotation.RateLimit;
 import com.cyberpet.model.ChatMessage;
+import com.cyberpet.security.SecurityUtil;
 import com.cyberpet.service.ChatHistoryService;
 import com.cyberpet.service.Chatservice;
 import com.cyberpet.service.EmbeddingService;
@@ -30,17 +28,18 @@ import com.cyberpet.service.MemoryVectorStore;
 import com.cyberpet.service.TtsService;
 
 /**
- * 聊天接口控制器（多用户架构）。
+ * 聊天接口控制器（JWT 多用户架构）。
  *
- * <p>支持通过 Header {@code X-User-Id} 或 Query Param {@code userId}
- * 传递用户身份，实现多用户聊天隔离。</p>
+ * <p>用户身份通过 JWT Token（{@code Authorization: Bearer <token>}）传递，
+ * 经 {@link com.cyberpet.security.JwtAuthenticationFilter} 解析后
+ * 注入 SecurityContext，Controller 通过 {@link SecurityUtil#getCurrentUserId()}
+ * 获取当前用户 ID，实现不同用户的聊天历史隔离。</p>
  *
  * <p>提供基于 SSE 的流式聊天接口，集成 RAG 长期记忆索引。
  * 每次 SSE 对话完成后自动将消息持久化到数据库，并异步索引到向量库。</p>
  */
 @Controller
 @RequestMapping("/api")
-@CrossOrigin("*")
 public class Chatcontroller {
 
     private final Chatservice chatservice;
@@ -69,83 +68,64 @@ public class Chatcontroller {
     }
 
     /**
-     * 流式聊天接口（多用户版）。
+     * 流式聊天接口（JWT 认证版）。
      *
-     * <p>通过 Header {@code X-User-Id} 或 Query Param {@code userId} 标识用户。
-     * 未传递时使用默认用户 ID=1 向后兼容。</p>
-     *
-     * <p>对话完成后自动保存 user + assistant 两条消息到数据库。</p>
+     * <p>从 SecurityContext 中获取当前登录用户 ID，
+     * 对话完成后自动保存 user + assistant 两条消息到数据库。</p>
      *
      * @param request 包含 {@code message} 字段的请求体 Map
-     * @param userIdHeader 通过 Header 传递的用户 ID
-     * @param userIdParam  通过 Query Param 传递的用户 ID
      * @return SseEmitter
      */
     @RateLimit(key = "text-chat", limit = 20, windowSeconds = 60,
                message = "说话太快啦，休息一下再和我说吧喵~")
-    @PostMapping(value = "/text-chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @PostMapping(value = "/text-chat")
     @ResponseBody
-    public SseEmitter textChat(@RequestBody Map<String, Object> request,
-                               @RequestHeader(value = "X-User-Id", required = false) Long userIdHeader,
-                               @RequestParam(value = "userId", required = false) Long userIdParam) {
-        Long userId = resolveUserId(userIdHeader, userIdParam);
+    public ResponseEntity<Map<String, String>> textChat(@RequestBody Map<String, Object> request) {
+        Long userId = SecurityUtil.getCurrentUserId();
         String text = (String) request.get("message");
-        SseEmitter emitter = new SseEmitter(300000L);
 
         if (text == null || text.isBlank()) {
-            sendAndComplete(emitter, "呜，我没听清你说什么呢~");
-            return emitter;
+            return ResponseEntity.ok(Map.of("reply", "呜，我没听清你说什么呢~"));
         }
 
-        long now = System.currentTimeMillis();
-        // 保存用户消息
-        ChatMessage userMsg = new ChatMessage("user", text, now);
-        chatHistoryService.append(userId, userMsg);
+        String reply;
+        try {
+            long now = System.currentTimeMillis();
+            chatHistoryService.append(userId, new ChatMessage("user", text, now));
 
-        // 累积 AI 回复
-        StringBuilder fullReply = new StringBuilder();
+            List<ChatMessage> history = chatHistoryService.loadAll(userId);
 
-        // 加载该用户的历史上下文
-        List<ChatMessage> history = chatHistoryService.loadAll(userId);
-        chatservice.chatStream(text, history).subscribe(
-                chunk -> {
-                    fullReply.append(chunk);
-                    try {
-                        emitter.send(chunk);
-                    } catch (IOException e) {
-                        emitter.completeWithError(e);
-                    }
-                },
-                error -> {
-                    System.err.println("[Chat] AI 调用失败: " + error.getMessage());
-                    error.printStackTrace();
-                    try {
-                        emitter.send("呜，后端出错了：" + error.getMessage());
-                    } catch (IOException ignored) {}
-                    emitter.completeWithError(error);
-                },
-                () -> {
-                    // 保存 AI 回复
-                    String replyText = fullReply.toString();
-                    ChatMessage aiMsg = new ChatMessage("assistant", replyText, System.currentTimeMillis());
-                    chatHistoryService.append(userId, aiMsg);
+            // 同步收集流式结果为完整字符串，避免 SSE chunked encoding 在 Electron 中中断
+            List<String> chunks = chatservice.chatStream(text, history).collectList().block();
+            reply = chunks == null ? "" : String.join("", chunks);
+            if (reply.isBlank()) {
+                reply = "喵~我现在脑子有点晕，稍后再陪你聊天哦。";
+            }
+        } catch (Exception e) {
+            System.err.println("[Chat] textChat 调用失败:");
+            e.printStackTrace();
+            reply = "喵~我现在脑子有点晕，稍后再陪你聊天哦。";
+        }
 
-                    sendAndComplete(emitter, "[DONE]");
-                    // RAG 异步索引
-                    indexConversationAsync(text, replyText);
-                }
-        );
+        try {
+            chatHistoryService.append(userId, new ChatMessage("assistant", reply, System.currentTimeMillis()));
+        } catch (Exception ignored) {}
 
-        return emitter;
+        indexConversationAsync(text, reply);
+
+        return ResponseEntity.ok(Map.of("reply", reply));
     }
 
     /**
-     * 解析用户 ID：优先取 Header，其次 Query Param，都没有则使用默认值 1。
+     * 安全关闭 SSE Emitter，任何 IOException 都只记录日志，不再向前端返回 500。
      */
-    private Long resolveUserId(Long header, Long param) {
-        if (header != null) return header;
-        if (param != null) return param;
-        return ChatHistoryService.DEFAULT_USER_ID;
+    private void safeComplete(SseEmitter emitter) {
+        try {
+            emitter.send("[DONE]");
+        } catch (IOException e) {
+            System.err.println("[Chat] 发送 [DONE] 失败，直接关闭: " + e.getMessage());
+        }
+        emitter.complete();
     }
 
     /**
@@ -153,7 +133,7 @@ public class Chatcontroller {
      */
     private void indexConversationAsync(String userMessage, String aiReply) {
         if (userMessage == null || aiReply == null) return;
-        String memoryText = "用户: " + userMessage + "\n小黑: " + aiReply;
+        String memoryText = "用户: " + userMessage + "\n白厄: " + aiReply;
         if (memoryText.length() < 5) return;
 
         CompletableFuture.runAsync(() -> {
@@ -168,15 +148,6 @@ public class Chatcontroller {
         });
     }
 
-    private void sendAndComplete(SseEmitter emitter, String data) {
-        try {
-            emitter.send(data);
-        } catch (IOException e) {
-            emitter.completeWithError(e);
-            return;
-        }
-        emitter.complete();
-    }
 
     /**
      * TTS 语音合成接口。
@@ -204,22 +175,18 @@ public class Chatcontroller {
         }
     }
 
-    // ==================== 聊天历史 API（多用户版） ====================
+    // ==================== 聊天历史 API（JWT 认证版） ====================
 
     /**
-     * 加载指定用户的聊天历史。
+     * 加载当前登录用户的聊天历史。
      *
-     * @param userIdHeader 通过 Header 传递的用户 ID
-     * @param userIdParam  通过 Query Param 传递的用户 ID
      * @return 聊天历史消息列表
      */
     @GetMapping("/chat-history")
     @ResponseBody
-    public ResponseEntity<List<ChatMessage>> loadHistory(
-            @RequestHeader(value = "X-User-Id", required = false) Long userIdHeader,
-            @RequestParam(value = "userId", required = false) Long userIdParam) {
+    public ResponseEntity<List<ChatMessage>> loadHistory() {
         try {
-            Long userId = resolveUserId(userIdHeader, userIdParam);
+            Long userId = SecurityUtil.getCurrentUserId();
             List<ChatMessage> history = chatHistoryService.loadAll(userId);
             return ResponseEntity.ok(history);
         } catch (Exception e) {
@@ -229,16 +196,14 @@ public class Chatcontroller {
     }
 
     /**
-     * 保存（替换）指定用户的聊天历史。
+     * 保存（替换）当前登录用户的聊天历史。
      */
     @PostMapping("/chat-history")
     @ResponseBody
     public ResponseEntity<Map<String, Object>> saveHistory(
-            @RequestBody List<ChatMessage> messages,
-            @RequestHeader(value = "X-User-Id", required = false) Long userIdHeader,
-            @RequestParam(value = "userId", required = false) Long userIdParam) {
+            @RequestBody List<ChatMessage> messages) {
         try {
-            Long userId = resolveUserId(userIdHeader, userIdParam);
+            Long userId = SecurityUtil.getCurrentUserId();
             chatHistoryService.saveAll(userId, messages);
             return ResponseEntity.ok(Map.of("ok", true, "count", messages.size()));
         } catch (Exception e) {
@@ -248,16 +213,25 @@ public class Chatcontroller {
     }
 
     /**
-     * 清空指定用户的聊天历史。
+     * 清空当前登录用户的聊天历史。
+     *
+     * <p>同步清空两处存储：
+     * <ul>
+     *   <li>MySQL 数据库中的聊天消息（{@link ChatHistoryService#clear(Long)}）</li>
+     *   <li>RAG 向量记忆（{@link MemoryVectorStore#clear()}，持久化在 rag-memory.json）</li>
+     * </ul>
+     * 这样用户点击"清空聊天记录"后，下次重启后端不会再加载到旧的向量记忆。</p>
      */
     @DeleteMapping("/chat-history")
     @ResponseBody
-    public ResponseEntity<Map<String, Object>> clearHistory(
-            @RequestHeader(value = "X-User-Id", required = false) Long userIdHeader,
-            @RequestParam(value = "userId", required = false) Long userIdParam) {
+    public ResponseEntity<Map<String, Object>> clearHistory() {
         try {
-            Long userId = resolveUserId(userIdHeader, userIdParam);
+            Long userId = SecurityUtil.getCurrentUserId();
+            // 1. 清空数据库中的聊天历史
             chatHistoryService.clear(userId);
+            // 2. 同步清空 RAG 向量记忆（内存 + rag-memory.json 文件）
+            //    注意：当前 RAG 没有按用户隔离，单用户场景下直接全清即可
+            vectorStore.clear();
             return ResponseEntity.ok(Map.of("ok", true));
         } catch (Exception e) {
             System.err.println("[ChatHistory] 清空失败: " + e.getMessage());

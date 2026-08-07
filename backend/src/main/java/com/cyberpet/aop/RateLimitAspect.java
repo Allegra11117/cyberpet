@@ -97,13 +97,20 @@ public class RateLimitAspect {
         long now = Instant.now().toEpochMilli();
 
         @SuppressWarnings("unchecked")
-        List<Long> result = redisTemplate.execute(
-                SLIDING_WINDOW_SCRIPT,
-                Collections.singletonList(redisKey),
-                String.valueOf(rateLimit.windowSeconds()),
-                String.valueOf(now),
-                String.valueOf(rateLimit.limit())
-        );
+        List<Long> result;
+        try {
+            result = redisTemplate.execute(
+                    SLIDING_WINDOW_SCRIPT,
+                    Collections.singletonList(redisKey),
+                    String.valueOf(rateLimit.windowSeconds()),
+                    String.valueOf(now),
+                    String.valueOf(rateLimit.limit())
+            );
+        } catch (Exception e) {
+            // Redis 不可用时降级放行：限流是辅助功能，不能拖垮核心业务
+            System.err.println("[RateLimit] Redis 异常，降级放行 (" + rateLimit.key() + "): " + e.getMessage());
+            return joinPoint.proceed();
+        }
 
         if (result == null || result.isEmpty()) {
             // Redis 异常，降级放行

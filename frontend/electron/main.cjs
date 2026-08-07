@@ -1,5 +1,5 @@
 // Electron 的核心 API、文件系统和路径模块是应用的基础设施
-const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, screen } = require("electron")
+const { app, BrowserWindow, ipcMain, globalShortcut, Tray, Menu, nativeImage, screen, desktopCapturer } = require("electron")
 const fs = require("fs")
 const path = require("path")
 const { spawn } = require("child_process")
@@ -242,9 +242,9 @@ function createWindow() {
   // 窗口紧贴内容（零透明边距），初始位置在屏幕右下角
   const display = screen.getPrimaryDisplay()
   const { width: screenW, height: screenH } = display.workAreaSize
-  // 初始只显示宠物：画布 300x400 = 300x400
-  const winW = 300
-  const winH = 400
+  // 初始只显示宠物：画布 600x800 = 窗口 600x800
+  const winW = 600
+  const winH = 800
 
   mainWin = new BrowserWindow({
     x: screenW - winW, y: screenH - winH,
@@ -273,6 +273,11 @@ function createWindow() {
   mainWin.setVisibleOnAllWorkspaces(true)
   mainWin.setBackgroundColor("#00000000")
   mainWin.setMenu(null)
+
+  // 透明区域点击穿透：默认忽略鼠标事件，避免 600x800 的透明窗口遮挡下层软件。
+  // forward:true 表示忽略时仍把 mousemove 转发给渲染进程，
+  // 渲染进程检测到悬停在宠物/聊天面板上时再通过 set-ignore-mouse 切回接收事件。
+  mainWin.setIgnoreMouseEvents(true, { forward: true })
 
   // Windows 平台下窗口事件处理：保持透明背景
   mainWin.on("focus", () => {
@@ -317,6 +322,8 @@ app.whenReady().then(async () => {
     await waitForBackend()
   }
   createWindow()
+  // 眼神追踪功能已被"晃腿"功能替代，不再自动启动鼠标轮询
+  // startCursorTracking()
 })
 
 // IPC 事件：关闭应用
@@ -327,6 +334,12 @@ ipcMain.on("hide-settings-window", () => {
   if (settingsWin && !settingsWin.isDestroyed()) {
     settingsWin.hide()
   }
+})
+
+// IPC 事件：切换鼠标穿透（渲染进程根据悬停位置动态切换）
+ipcMain.on("set-ignore-mouse", (event, ignore) => {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (win) win.setIgnoreMouseEvents(!!ignore, { forward: true })
 })
 
 // IPC 事件：调整宠物窗口大小
@@ -376,6 +389,98 @@ ipcMain.on("conv-update", (event, msgs) => {
 // IPC 事件：获取对话数据（同步返回，供 sendSync 使用）
 ipcMain.on("get-conversation", (event) => {
   event.returnValue = conversation
+})
+
+// IPC 事件：打开设置窗口（聊天窗口点击头像触发）
+ipcMain.on("open-settings-window", () => {
+  openSettings()
+})
+
+// 用户资料更新广播：在桌宠窗口与设置窗口之间同步
+ipcMain.on("profile-update", (event, data) => {
+  const sender = event.sender
+  if (mainWin && !mainWin.isDestroyed() && mainWin.webContents !== sender) {
+    mainWin.webContents.send("profile-update", data)
+  }
+  if (settingsWin && !settingsWin.isDestroyed() && settingsWin.webContents !== sender) {
+    settingsWin.webContents.send("profile-update", data)
+  }
+})
+
+// 屏幕截图：返回主屏 PNG 的 base64（不带 data: 前缀），供桌宠"看一眼屏幕"
+// 注意：调用方需将结果拼成 data:image/png;base64,... 才能直接当 img src 用
+ipcMain.handle("capture-screen", async () => {
+  try {
+    // 取主屏尺寸作为缩略图大小上限，避免传输过大图片
+    const primaryDisplay = screen.getPrimaryDisplay()
+    const { width, height } = primaryDisplay.size
+    // 限制最大宽度 1280，等比缩放，降低视觉模型 token 消耗
+    const maxW = 1280
+    const thumbW = Math.min(width, maxW)
+    const thumbH = Math.round((thumbW / width) * height)
+
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: thumbW, height: thumbH },
+      fetchWindowIcons: false,
+    })
+    if (!sources || sources.length === 0) {
+      return { ok: false, error: "未找到可截取的屏幕" }
+    }
+    // 取第一个屏幕（通常是主屏）
+    const pngBuffer = sources[0].thumbnail.toPNG()
+    return { ok: true, base64: pngBuffer.toString("base64"), width: thumbW, height: thumbH }
+  } catch (e) {
+    console.error("[capture-screen] 截屏失败:", e)
+    return { ok: false, error: String(e && e.message ? e.message : e) }
+  }
+})
+
+// ============================================================
+// 全局鼠标位置追踪（眼神跟随）
+// ============================================================
+// 注：眼神追踪功能已被"晃腿"功能替代（保留代码以备未来重新启用）
+// 用 setInterval 轮询 screen.getCursorScreenPoint()，
+// 把 {鼠标屏幕坐标, 桌宠主窗口当前坐标和大小} 推给渲染进程，
+// 渲染进程转换为本地坐标后调用 Live2D lookAt()。
+let cursorTrackingTimer = null
+const CURSOR_TRACKING_INTERVAL = 33  // ~30fps，眼神平滑跟随足够
+
+function pushCursorPos() {
+  if (!mainWin || mainWin.isDestroyed()) return
+  try {
+    const pt = screen.getCursorScreenPoint()
+    const b = mainWin.getBounds()
+    mainWin.webContents.send("cursor-pos", {
+      cursorX: pt.x,
+      cursorY: pt.y,
+      winX: b.x,
+      winY: b.y,
+      winW: b.width,
+      winH: b.height,
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+function startCursorTracking() {
+  if (cursorTrackingTimer) return
+  cursorTrackingTimer = setInterval(pushCursorPos, CURSOR_TRACKING_INTERVAL)
+}
+
+function stopCursorTracking() {
+  if (cursorTrackingTimer) {
+    clearInterval(cursorTrackingTimer)
+    cursorTrackingTimer = null
+  }
+}
+
+// 渲染进程开关眼神追踪（保留 IPC 接口以备未来重新启用）
+ipcMain.handle("set-cursor-tracking", (event, enabled) => {
+  if (enabled) startCursorTracking()
+  else stopCursorTracking()
+  return !!enabled
 })
 
 // 应用退出前：注销全局快捷键 + 关闭后端子进程

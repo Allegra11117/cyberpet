@@ -27,6 +27,19 @@ const RE_HALFWIDTH_PAREN = /\([^)]+\)/g
 /** 【状态/动作】中文方括号格式 */
 const RE_BRACKET = /【[^】]+】/g
 
+/** 半角方括号标记，如 [表情:xxx]；也覆盖乱码变体如 [è¡¨æƒ…:sad] */
+const RE_SQUARE_TAG = /\[[^\]\n]{0,30}\]/g
+
+/** emoji / 表情符号（TTS 无法朗读，会读成乱码） */
+const RE_EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{200D}]/gu
+
+/**
+ * 拉丁扩展字符（U+0080–U+024F）。
+ * 典型乱码特征：UTF-8 字节被按 Latin-1/Windows-1252 误读时产生 è¡¨æƒ… 这类字符。
+ * 纯中文对白不会合法使用这些字符，直接删除。
+ */
+const RE_MOJIBAKE = /[\u0080-\u024F]/g
+
 /** 多个连续的波浪线 ~ */
 const RE_WAVY = /～+/g
 
@@ -49,10 +62,13 @@ const RE_DUP_PUNCT = /([。！？；，、])\1+/g
  */
 export function filterNonVerbal(text: string): string {
   return text
+    .replace(RE_SQUARE_TAG, '')
     .replace(RE_ASTERISK, '')
     .replace(RE_FULLWIDTH_PAREN, '')
     .replace(RE_HALFWIDTH_PAREN, '')
     .replace(RE_BRACKET, '')
+    .replace(RE_EMOJI, '')
+    .replace(RE_MOJIBAKE, '')
     .replace(RE_WAVY, '')
     .replace(RE_DUP_PUNCT, (_, p) => p)
     .replace(RE_SPACES, '')

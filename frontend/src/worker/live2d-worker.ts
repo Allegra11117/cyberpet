@@ -10,6 +10,54 @@
  * - PIXI.Application 直接绑定 OffscreenCanvas
  */
 
+// 在 Web Worker 中 pixi-live2d-display/cubism4 会访问 window，
+// 将 self 挂到 window，让它以为自己仍在主线程。
+;(self as any).window = self
+
+// pixi.js 在模块加载时就会访问 document.createElement('canvas') 来检测 WebGL，
+// 必须在 import('pixi.js') 之前提供 fake document，否则 BatchRenderer 等系统初始化失败。
+function createFakeCanvas(): any {
+  const cvs = new OffscreenCanvas(1, 1)
+  return new Proxy(cvs, {
+    set(target, prop, value) {
+      if (prop === 'width' || prop === 'height') {
+        ;(target as any)[prop] = Number(value) || 1
+        return true
+      }
+      return Reflect.set(target, prop, value)
+    },
+    get(target, prop) {
+      if (prop === 'style') {
+        return { width: '', height: '', setProperty: () => {} }
+      }
+      const val = (target as any)[prop]
+      return typeof val === 'function' ? val.bind(target) : val
+    },
+  }) as any
+}
+
+function createFakeElement(tag?: string): any {
+  if (tag === 'canvas') return createFakeCanvas()
+  return {
+    style: {},
+    appendChild: () => {},
+    removeChild: () => {},
+    setAttribute: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+}
+
+if (typeof document === 'undefined') {
+  ;(self as any).document = {
+    createElement: createFakeElement,
+    body: createFakeElement(),
+    documentElement: { style: {}, addEventListener: () => {}, removeEventListener: () => {} },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+}
+
 // ============================================================
 // 全局类型声明
 // ============================================================
@@ -23,11 +71,14 @@ interface Live2DCubismCore {
 // ============================================================
 // 内部状态
 // ============================================================
-let app: import('pixi.js').Application | null = null
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let app: any = null
 let model: import('pixi-live2d-display').Live2DModel | null = null
 let modelShake: (import('pixi-live2d-display').Expression | import('pixi-live2d-display').Motion) | null = null
 let canvasW = 300
 let canvasH = 400
+let baseUrl = ''
+let dpr = 1
 
 // 视线跟踪缓动状态
 let curEyeX = 0, curEyeY = 0
@@ -51,8 +102,8 @@ const RAND_MOTION_INTERVAL = 120  // 每 2 秒 (120 ticks at ~60fps)
 // ============================================================
 async function loadCubismCore(): Promise<boolean> {
   try {
-    // 使用 self.location 解析相对路径（兼容 file:// / http:// 等各种协议）
-    const cubismUrl = new URL('live2d/live2dcubismcore.min.js', self.location.href)
+    // 使用主线程传入的 baseUrl 解析，避免 Worker 脚本位置导致路径错误
+    const cubismUrl = new URL('live2d/live2dcubismcore.min.js', baseUrl || self.location.href)
     const resp = await fetch(cubismUrl.href)
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const code = await resp.text()
@@ -82,28 +133,79 @@ async function loadCubismCore(): Promise<boolean> {
 async function initApp(canvas: OffscreenCanvas, w: number, h: number): Promise<boolean> {
   try {
     const PIXI = await import('pixi.js')
+    // pixi-live2d-display 会检查 window.PIXI，暴露到全局避免警告
+    ;(self as any).PIXI = PIXI
     canvasW = w
     canvasH = h
 
+    // 主线程传进来的 OffscreenCanvas 没有 style 属性，
+    // 但 PixiJS ViewSystem.resizeView 会访问 view.style.width/height。
+    // 用 Proxy 包一层，给真实 canvas 补上 style 存根。
+    const viewCanvas = new Proxy(canvas, {
+      get(target, prop) {
+        if (prop === 'style') {
+          return { width: '', height: '', setProperty: () => {} }
+        }
+        const val = (target as any)[prop]
+        return typeof val === 'function' ? val.bind(target) : val
+      },
+      set(target, prop, value) {
+        if (prop === 'width' || prop === 'height') {
+          ;(target as any)[prop] = Number(value) || 1
+          return true
+        }
+        return Reflect.set(target, prop, value)
+      },
+    })
+
+    // 使用 PIXI.Application 而非直接 new Renderer。
+    // Application 会完整触发所有系统（含 BatchRenderer）的 contextChange 初始化，
+    // 直接 new Renderer 在 Worker 中容易漏掉这一步，导致渲染时 _batchEnabled 为 null。
     app = new PIXI.Application({
-      view: canvas,
+      view: viewCanvas,
       width: w,
       height: h,
       backgroundAlpha: 0,
       antialias: true,
-      resolution: Math.min(devicePixelRatio || 2, 2),
+      resolution: Math.min(dpr, 2),
       autoDensity: true,
       preserveDrawingBuffer: true,
+      hello: false,
     })
+
+    // Application 自带的 ticker 在 Worker 中不一定可靠，关闭它改用我们的循环
+    app.ticker.stop()
 
     // 禁用交互事件（避免 Worker 内 DOM 事件报错）
     app.stage.eventMode = 'none'
     app.stage.interactiveChildren = false
 
-    // 注册每帧更新
-    app.ticker.add(tick)
+    // 添加调试矩形，5 秒后移除，用于确认 Worker 渲染确实输出到画布
+    const debugBox = new PIXI.Graphics()
+    debugBox.beginFill(0xff0000)
+    debugBox.drawRect(10, 10, 60, 60)
+    debugBox.endFill()
+    app.stage.addChild(debugBox)
+    setTimeout(() => {
+      try {
+        app?.stage?.removeChild(debugBox)
+        debugBox.destroy()
+      } catch {}
+    }, 5000)
 
-    console.log('[Live2D Worker] PIXI.Application 已初始化', w, 'x', h)
+    // 手动渲染循环：Worker 中没有 requestAnimationFrame，Ticker 不一定自动跑
+    let renderInterval: any = null
+    function renderLoop() {
+      if (!app) {
+        if (renderInterval) clearInterval(renderInterval)
+        return
+      }
+      tick()
+      app.renderer.render(app.stage)
+    }
+    renderInterval = setInterval(renderLoop, 1000 / 60)
+
+    console.log('[Live2D Worker] PIXI Application 已初始化', w, 'x', h)
     return true
   } catch (e) {
     console.error('[Live2D Worker] PIXI 初始化失败:', e)
@@ -116,7 +218,7 @@ async function initApp(canvas: OffscreenCanvas, w: number, h: number): Promise<b
 // ============================================================
 async function loadLive2DModel(
   _modelName: string,
-  modelFile: string,
+  modelUrl: string,
   scale: number,
   xMultiplier: number,
   yMultiplier: number,
@@ -132,16 +234,28 @@ async function loadLive2DModel(
     }
 
     const { Live2DModel } = await import('pixi-live2d-display/cubism4')
+
     Live2DModel.registerTicker(app.ticker)
 
-    // 从 public/ 同级路径加载模型（兼容 file:// 协议）
-    const modelUrl = new URL(`live2d/${modelFile}`, self.location.href)
-    model = await Live2DModel.from(modelUrl.href, { autoInteract: false })
+    // modelUrl 已由主线程解析为绝对路径（兼容 http:// 与 file:// 协议）
+    model = await Live2DModel.from(modelUrl, { autoInteract: false })
 
     model.anchor.set(0.5, 0.5)
     model.scale.set(scale)
     model.x = canvasW * xMultiplier
     model.y = canvasH * yMultiplier
+
+    console.log(
+      '[Live2D Worker] 模型尺寸:',
+      model.width,
+      'x',
+      model.height,
+      '位置:',
+      model.x,
+      model.y,
+      '缩放:',
+      scale,
+    )
 
     // 尝试空动画
     if (model.internalModel && model.internalModel.motionManager) {
@@ -157,7 +271,7 @@ async function loadLive2DModel(
     }
 
     app.stage.addChild(model)
-    console.log('[Live2D Worker] 模型已加载:', modelFile)
+    console.log('[Live2D Worker] 模型已加载:', modelUrl)
     return true
   } catch (e) {
     console.error('[Live2D Worker] 模型加载失败:', e)
@@ -201,10 +315,17 @@ function triggerRandomMotion() {
 }
 
 // ============================================================
-// 每帧更新 (PixiJS Ticker 回调)
+// 每帧更新
 // ============================================================
 function tick() {
-  if (!model || !modelShake) return
+  if (!model) return
+
+  // 更新 Live2D core 状态
+  try {
+    model.update(1.0 / 60.0)
+  } catch (e) {
+    console.warn('[Live2D Worker] model.update() 失败:', e)
+  }
 
   // 视线缓动
   const dt = 1.0 / 60.0
@@ -284,7 +405,9 @@ self.onmessage = async (e: MessageEvent) => {
 }
 
 async function handleInit(data: any) {
-  const { canvas, width, height } = data
+  const { canvas, width, height, baseUrl: pageBaseUrl, devicePixelRatio: pageDpr } = data
+  if (pageBaseUrl) baseUrl = pageBaseUrl
+  if (pageDpr) dpr = pageDpr
   const coreReady = await loadCubismCore()
   if (!coreReady) {
     postMessage({ type: 'error', message: 'CubismCore 加载失败' })
@@ -299,12 +422,12 @@ async function handleInit(data: any) {
 }
 
 async function handleLoadModel(data: any) {
-  const { modelName, modelFile, scale, xMultiplier, yMultiplier } = data
-  const ok = await loadLive2DModel(modelName, modelFile, scale, xMultiplier, yMultiplier)
+  const { modelName, modelUrl, scale, xMultiplier, yMultiplier } = data
+  const ok = await loadLive2DModel(modelName, modelUrl, scale, xMultiplier, yMultiplier)
   if (ok) {
     postMessage({ type: 'loaded', modelName })
   } else {
-    postMessage({ type: 'error', message: `模型加载失败: ${modelFile}` })
+    postMessage({ type: 'error', message: `模型加载失败: ${modelUrl}` })
   }
 }
 

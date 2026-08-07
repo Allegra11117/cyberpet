@@ -23,6 +23,14 @@ public class TtsService {
     @Value("${spring.ai.openai.api-key}")
     private String apiKey;
 
+    /** 复刻音色绑定的合成模型（创建音色时的 target_model，必须与合成模型一致） */
+    @Value("${cyberpet.tts.model:qwen3-tts-vc-2026-01-22}")
+    private String ttsModel;
+
+    /** 白厄复刻音色 voice_id */
+    @Value("${cyberpet.tts.voice:qwen-tts-vc-baie-voice-20260727225829169-1fd3}")
+    private String ttsVoice;
+
     private final HttpClient httpClient = HttpClient.newHttpClient();
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -42,40 +50,32 @@ public class TtsService {
     }
 
     public byte[] synthesize(String text) throws Exception {
+        System.out.println("[TTS] 合成文本: " + text);
         Exception lastErr = null;
 
+        // 2026-07-27 改用「白厄声音复刻」音色：
+        // - 复刻音色绑定 qwen3-tts-vc-2026-01-22（target_model 须与合成模型完全一致）
+        // - 请求仅需 input.text + input.voice，无需 language_type
+        // - 返回为 24kHz WAV（output.audio.url），extractAudioFromJson 已兼容下载
         Endpoint[] endpoints = {
-            // 方案 A：OpenAI 兼容音频接口（直接返回 binary MP3）
+            // 方案 A：白厄复刻音色（模型/音色见 application.properties 的 cyberpet.tts.*）
             new Endpoint(
-                "https://dashscope.aliyuncs.com/compatible-mode/v1/audio/speech",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
                 t -> objectMapper.writeValueAsString(Map.of(
-                    "model", "cosyvoice-v1",
-                    "input", t,
-                    "voice", "longxiaochun",
-                    "response_format", "mp3"
+                    "model", ttsModel,
+                    "input", Map.of("text", t, "voice", ttsVoice)
                 )),
-                true
+                false
             ),
-            // 方案 B：多模态生成接口（返回 JSON with base64）
+            // 方案 B：旧版 qwen-tts（voice 放 parameters 的兼容写法）
             new Endpoint(
                 "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
                 t -> objectMapper.writeValueAsString(Map.of(
                     "model", "qwen-tts",
                     "input", Map.of("text", t),
-                    "parameters", Map.of("voice", "Momo", "format", "mp3")
+                    "parameters", Map.of("voice", "Ethan", "format", "mp3")
                 )),
                 false
-            ),
-            // 方案 C：尝试不带路径前缀的版本
-            new Endpoint(
-                "https://dashscope.aliyuncs.com/compatible-mode/v1/audio/speech",
-                t -> objectMapper.writeValueAsString(Map.of(
-                    "model", "qwen-tts",
-                    "input", t,
-                    "voice", "Momo",
-                    "response_format", "mp3"
-                )),
-                true
             ),
         };
 
